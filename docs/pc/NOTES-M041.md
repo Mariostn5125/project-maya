@@ -230,3 +230,60 @@ input-copy bounds, publication and stale count clearing, graph exclusions and
 Windows submission order, stage totals, and logit comparison failures including
 signed zero and missing replay. These simulations do not validate device memory
 ordering. CUDA compilation, model parity, WDDM replay and throughput need the PC.
+
+## Round 3
+
+**Byte 44 was uninitialized padding.** In the 104-byte x64 `Finish`, `quant`
+occupies bytes 40–43 and `dst` starts at 48. There is a second four-byte gap
+at 68–71 between `dst_f16` and `pdst`. The kernel reads neither gap.
+`graphs::detail::stage` copies the whole argument, so different stack contents
+can trip `graphs_audit` even when every field agrees.
+
+`finish()` already sets `graphs::Dyn`. The audit compares two traversals of
+the **same** window. On later windows `graphs_refill` updates the node with
+the new position and destinations. Both checks and updates stay in place.
+
+I replaced the gaps with zero-initialized integers in `Finish` and did the
+same for the other padded dynamic arguments on this decode path (`Rows`,
+`AttnRows`, `RoutePair`, `Xfer`, `MxArgs` and `iq::Args`). Only `Finish` was
+reported on the PC. This keeps all original offsets and kernel arithmetic.
+Graphs remain opt-in with `MAYA_DS4_GRAPHS=1`.
+
+### Origin and local checks
+
+A temporary C++17 host test used the staging, journal, finish wrapper and
+audit code from `9bc50cec`, before DOWN_EARLY and STORE_ROUTE. Constructing
+`Finish` in storage prefilled with `00` and `f7` reproduced the exact argument
+3, byte 44 mismatch. The gap at 68 differed too. The bug predates both
+switches and can surface without Windows, a layer split or multiple threads.
+
+With the fix, the same test passed at GCC `-O0`, `-O2` and `-O3`. A deliberate
+`pos` change still failed the audit at byte 16. The stubbed graph update
+received the new position for both packed and unpacked finishes. Host layout
+checks confirmed unchanged sizes, alignments and every original field offset
+for all seven structs. PCIe, lane wave, cache swap and `git diff --check` passed.
+CUDA compilation, WDDM replay and model parity remain unverified here.
+
+### Verify on the PC
+
+Rebuild and use the two-GPU `$run` above with at least 64 prompt tokens,
+HC_FUSE and ROUTE_FUSE on, RAM_SKIP_W and DS4_PROF at 0. Check the original
+failure first, then isolate graphs with both optimizations off.
+
+```powershell
+$env:DS4_COPY_IDLE = '0'
+$env:MAYA_DS4_GRAPHS = '1'
+$env:MAYA_DS4_DOWN_EARLY = '1'
+$env:MAYA_DS4_STORE_ROUTE = '1'
+& $exe @run --down-early-check 128
+& $exe @run --store-route-check 128
+
+$env:MAYA_DS4_DOWN_EARLY = '0'
+$env:MAYA_DS4_STORE_ROUTE = '0'
+& $exe @run --graphs-check 128 --n 0
+```
+
+Require exit 0, `first CUDA graph replay` and no disarm in each run. The first
+two must report positive replayed windows and `IDENTICAL 128 logit rows`.
+The last compares greedy tokens only (`GC IDENTICAL 128 128` for a full run,
+fewer if the model reaches EOS early).

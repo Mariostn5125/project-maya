@@ -49,14 +49,18 @@ void embed(const uint16_t* rows_bf16, int T, float* h, int dim, int hc, cudaStre
 /// dst is given, or packed (quant > 0: the cache format of that number, kv_row_bytes) to pdst + v * pdst_stride bytes
 /// when pdst is given (x then left as it was).
 struct Finish {
+    // The graph audit compares dynamic arguments byte for byte. Give alignment gaps
+    // explicit zero values so staging a copy cannot pick up different stack bytes.
     const float* w = nullptr;
     float eps = 1e-20f;
     int rd = 0, pos = 0, inverse = 0, vpp = 1, pos_step = 1;
     const float* freqs = nullptr;   // rd / 2 values
     int quant = 0;
+    int pad_dst = 0;
     uint16_t* dst = nullptr;
     long long dst_stride = 0;
     int dst_f16 = 0;
+    int pad_pdst = 0;
     uint8_t* pdst = nullptr;
     long long pdst_stride = 0;
     // (DS4_DECODE_TRIM 2) non-null: the values written to x also rounded to int8 as gguf mv rounds a Q8_0 job's input
@@ -208,6 +212,7 @@ struct Rows {
     int n[kWin];
     int k[kWin];
     int gen = 0, R = 1, kcap = 0, ccap = 0, blk = 1;
+    int pad_p0 = 0;
     long long p0 = 0;
 };
 
@@ -273,6 +278,7 @@ struct AttnRows {
     // then the chunk's), selecting min(kcap, (its position + 1) / R) compressed rows when R > 0; its window starts at
     // position lo or later (0: the whole window - a truncated prompt's consumer layers see only its tail)
     int gen = 0, t0 = 0, win = 0, R = 0, kcap = 0;
+    int pad_p0 = 0;
     long long p0 = 0, lo = 0;
 };
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
@@ -440,9 +446,11 @@ struct RoutePair {
     const float *logits = nullptr, *bias = nullptr;   // route_publish's
     int n = 0, k = 0;
     float route_scale = 1.0f;
+    int pad_vram = 0;
     const unsigned long long* vram = nullptr;
     const float* x = nullptr;
     int dim = 0;
+    int pad_idx = 0;
     int* idx = nullptr;
     float* w = nullptr;
     unsigned long long* plan_ptr = nullptr;
@@ -460,6 +468,7 @@ struct RoutePair {
     int warp_topk = 0;   // (DS4_ROUTE_WARP: route_pair sets it)
     unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: the device's arrival count, 0 between launches - the last block publishes)
     float prior = 0.0f;   // (DS4_ROUTE_PRIOR: route_publish's prior; 0 = none)
+    int pad_end = 0;
 };
 /// STORE_ROUTE: one token, no guess block, publish from the routing block itself.
 bool route_pair(const RoutePair& a, cudaStream_t s, bool current_only = false);
@@ -544,6 +553,7 @@ struct Xfer {
     void* dst[4] = {nullptr, nullptr, nullptr, nullptr};
     size_t bytes[4] = {0, 0, 0, 0};
     int n = 0;
+    int pad_end = 0;
 };
 void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s);
 // Windows (WDDM, CUDA and HIP alike) holds launches back until the host waits or queries the stream: the work queued on

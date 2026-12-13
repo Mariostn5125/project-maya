@@ -61,6 +61,7 @@ struct Args {
     size_t tr[3] = {0, 0, 0};   // the roles' offsets in a blob
     int n_embd = 0, n_ff = 0;
     float limit = 0.0f;
+    int pad_xq = 0;   // graph audit compares the entire argument, including alignment gaps
     const int8_t* xq = nullptr;
     const float* xd = nullptr;
     const int8_t* hq = nullptr;
@@ -73,6 +74,7 @@ struct Args {
                              // the gate's sums in h first - each value the same as one pass gives
     int pexp = 0;            // 1: the token kernels' SwiGLU takes exp_portable (ds4_par_exp.h, DS4_LANE_PARITY), the
                              // CPU lane's exp bit for bit, in place of CUDA's expf (its ex2.approx)
+    int pad_end = 0;
 };
 /// grid (n_ff / 8, groups): h of every entry (ne_max: a group's most entries).  false: a type not covered.
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s);

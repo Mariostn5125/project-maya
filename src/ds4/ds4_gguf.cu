@@ -945,11 +945,13 @@ struct MxArgs {
     size_t tr[3];
     int n_embd, n_ff;
     float limit;
+    int pad_xq = 0;   // graph audit compares the entire argument, including alignment gaps
     const int8_t* xq;   // x rounded to int8 (a token's: row 0; a window's: row t), q8_quant's rows of n_embd
     const float* xd;
     const int8_t* hq;   // h rounded to int8, row e = the entry, rows of n_ff
     const float* hd;
     int pexp;           // (DS4_LANE_PARITY) the SwiGLU's exp in plain IEEE operations, as the CPU lane's rows
+    int pad_end = 0;
 };
 
 __device__ __forceinline__ bool mx_group(const MxArgs& a, int grp, const uint8_t*& blob, int& m0, int& m1) {
