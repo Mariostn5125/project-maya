@@ -3,6 +3,8 @@
 //   maya-ds4 --pack <model>/maya-ds4 --ids 0,128803,... --n 16          greedy tokens after the ids
 //   maya-ds4 --pack ... --ids ... --dump-logits out.f32                every position's logits (the oracle's check)
 //   maya-ds4 --pack ... --ids ... --graphs-check 64 [--n 0]            the same-state graphs check (MAYA_DS4_GRAPHS)
+//   maya-ds4 --pack ... --ids ... --down-early-check 64                compare logits (MAYA_DS4_DOWN_EARLY=1)
+//   maya-ds4 --pack ... --ids ... --store-route-check 64               compare logits (MAYA_DS4_STORE_ROUTE=1)
 //   maya-ds4 --pack ... --serve                                       Maya's engine protocol on stdin / stdout
 //
 // --serve speaks what serve/server.py's StrataEngine expects: INFO lines, then `READY <context> stop`; per request
@@ -137,6 +139,7 @@ void usage() {
                  "           [--vision on|off] [--mmap-experts on|off|auto] [--experts N (lossy: the router's top N)]\n"
                  "           [--parallel N (--serve: N conversations at once)]\n"
                  "           [--ssd-cache GB|auto|off [--ssd-policy lru|lfu]]   (the in-place experts in a RAM store; opt-in)\n"
+                 "           [--down-early-check N | --store-route-check N]   (compare N logit rows with --ids)\n"
                  "           [--ablate DIRECTION.gguf|ADAPTER.gguf [--ablate-layer N] [--ablate-scale F]\n"
                  "            [--ablate-default on|off]]   (--serve: GEN ablate=0|1 per request)\n"
                  "           (--ids I,J,... | @FILE [--images FILE] [--n N] [--dump-logits FILE] | --ppl FILE | --serve\n"
@@ -254,7 +257,9 @@ void prof_line(const maya::ds4::Stats& s0, const maya::ds4::Stats& s) {
     const double pw = (double) (s.prof_tokens - s0.prof_tokens);           // windows
     const double pr = std::max(1.0, (double) (s.prof_rows - s0.prof_rows));  // their rows
     double sum = 0;
-    for (int i = 0; i < 12; ++i) sum += (s.prof_ms[i] - s0.prof_ms[i]) / pw;   // (6-7 the prompt chunks' own, 0 here)
+    auto ms = [&](int i) { return s.prof_ms[i] - s0.prof_ms[i]; };
+    for (int i = 0; i < 12; ++i) sum += ms(i) / pw;
+    const double routing = ms(11) + ms(2), gate = ms(3) + ms(6), down = ms(7) + ms(5);
     // (the attention whole: stage 1 the output projections alone, 8 the hc entry / engram, 9 the input GEMVs and q's
     //  norm, 10 the core - the KV rows' finish, the compressor, the indexer, the sparse attention)
     const double att_w = (s.prof_ms[1] - s0.prof_ms[1]) + (s.prof_ms[8] - s0.prof_ms[8]) +
@@ -264,14 +269,24 @@ void prof_line(const maya::ds4::Stats& s0, const maya::ds4::Stats& s) {
                          "attention %.2f, routing + shared expert %.2f, experts gate/up %.2f, waiting for the CPU "
                          "lane %.2f, down + post %.2f; %lld windows, %.2f rows a window\n",
                  sum, rw, sum / rw, (s.prof_ms[0] - s0.prof_ms[0]) / pw, att_w / pw,
-                 (s.prof_ms[2] - s0.prof_ms[2]) / pw, (s.prof_ms[3] - s0.prof_ms[3]) / pw,
-                 (s.prof_ms[4] - s0.prof_ms[4]) / pw, (s.prof_ms[5] - s0.prof_ms[5]) / pw,
+                 routing / pw, gate / pw, ms(4) / pw, down / pw,
                  (long long) (s.prof_tokens - s0.prof_tokens), rw);
     std::fprintf(stderr, "GPU per row (DS4_PROF): %.3f ms - between layers %.3f, attention %.3f, routing + shared "
                          "expert %.3f, experts gate/up %.3f, waiting for the CPU lane %.3f, down + post %.3f\n",
                  sum / rw, (s.prof_ms[0] - s0.prof_ms[0]) / pr, att_w / pr,
-                 (s.prof_ms[2] - s0.prof_ms[2]) / pr, (s.prof_ms[3] - s0.prof_ms[3]) / pr,
-                 (s.prof_ms[4] - s0.prof_ms[4]) / pr, (s.prof_ms[5] - s0.prof_ms[5]) / pr);
+                 routing / pr, gate / pr, ms(4) / pr, down / pr);
+    if (ms(11) > 0)
+        std::fprintf(stderr, "GPU MoE per window (DS4_PROF, ms): FFN entry + router %.3f, shared %.3f, resident "
+                             "gate/up %.3f, PCIe fetch + gate/up %.3f, early down %.3f, response wait %.3f, "
+                             "remaining MoE + post %.3f\n",
+                     ms(11) / pw, ms(2) / pw, ms(3) / pw, ms(6) / pw, ms(7) / pw, ms(4) / pw, ms(5) / pw);
+    if (s.prof_requests > s0.prof_requests) {
+        const double service = s.prof_service_ms - s0.prof_service_ms, experts = s.prof_expert_ms - s0.prof_expert_ms;
+        std::fprintf(stderr, "CPU lane per window (DS4_PROF): %.2f requests, %.2f with CPU work, %.3f ms service "
+                             "(%.3f experts including store, %.3f other), %.3f ms store read wait\n",
+                     (s.prof_requests - s0.prof_requests) / pw, (s.prof_cpu_calls - s0.prof_cpu_calls) / pw,
+                     service / pw, experts / pw, (service - experts) / pw, (s.store_wait_ms - s0.store_wait_ms) / pw);
+    }
     // (each GPU apart, a step - a window now, plain or verify alike - and its rows)
     const double rows = pr / pw;
     for (int dv = 0; dv < 2; ++dv) {
@@ -4166,6 +4181,7 @@ int main(int argc, char** argv) {
     std::string ids_s, dump, eos = "1", ppl;
     int n = 0, window = 16, suffix_draft = 3;
     int graphs_check = 0;   // (--graphs-check N: the same-state graphs check - decode N eager, restore, N replayed)
+    int down_early_check = 0, store_route_check = 0;
     bool spec = true;
     bool dspark_on_asked = false;   // (--dspark on given: a pack without drafter blocks is then told)
     float temp = 0.0f;   // the CLI's sampling (0: greedy)
@@ -4276,6 +4292,8 @@ int main(int argc, char** argv) {
         else if (a == "--window") window = std::max(1, std::atoi(val("--window").c_str()));   // (> 16: the chunked prompt path)
         else if (a == "--dump-logits") dump = val("--dump-logits");
         else if (a == "--graphs-check") graphs_check = std::max(1, std::atoi(val("--graphs-check").c_str()));
+        else if (a == "--down-early-check") down_early_check = (int) num("--down-early-check", 1, INT_MAX, true);
+        else if (a == "--store-route-check") store_route_check = (int) num("--store-route-check", 1, INT_MAX, true);
         else if (a == "--ppl") ppl = val("--ppl");
         else if (a == "--ablate") o.ablate = val("--ablate");
         else if (a == "--ablate-layer") o.ablate_layer = (int) num("--ablate-layer", 1, 4096, true);
@@ -4320,6 +4338,25 @@ int main(int argc, char** argv) {
             return 2;
         }
         return maya::ds4::pack_info(o.pack, o.profile, kernel_types(), stdout);
+    }
+    const int decode_check = std::max(down_early_check, store_route_check);
+    if (decode_check > 0) {
+        if (ids_s.empty() || !dump.empty() || graphs_check > 0 || serve_mode || (down_early_check && store_route_check)) {
+            std::fprintf(stderr, "use one of --down-early-check and --store-route-check with --ids, separately "
+                                 "from --dump-logits, --graphs-check and --serve\n");
+            return 2;
+        }
+        // Keep placement fixed across the slot restore. A timed split can change the
+        // arithmetic of a pick between passes. DS4_STREAM_FORCE can test a fixed split.
+        o.expert_cache = false;
+        const char* force = std::getenv("DS4_STREAM_FORCE");
+        if (!force || !*force) {
+#if defined(_WIN32)
+            _putenv_s("DS4_STREAM", "0");
+#else
+            setenv("DS4_STREAM", "0", 1);
+#endif
+        }
     }
     if (marks_check && ids_s.empty()) {
         std::fprintf(stderr, "--marks-check needs --ids (a prompt of two chunks or more)\n");
@@ -4626,6 +4663,16 @@ int main(int argc, char** argv) {
     const long long io0 = io_read_bytes();
     std::fprintf(stderr, "prompt's host time: layers %.0f ms, head wait %.0f, Engram waits %.0f, CPU lane %.0f\n",
                  s0.layer_ms - sp.layer_ms, s0.head_ms - sp.head_ms, s0.engram_ms - sp.engram_ms, s0.cpu_ms - sp.cpu_ms);
+    if (decode_check > 0) {
+        const char* name = store_route_check ? "STORE_ROUTE" : "DOWN_EARLY";
+        std::string why;
+        if (!m.check_decode_switch(decode_check, store_route_check > 0, why)) {
+            std::fprintf(stderr, "%s check failed: %s\n", name, why.c_str());
+            return 1;
+        }
+        std::printf("%s IDENTICAL %d logit rows, %u graph launches\n", name, decode_check, m.graphs_windows());
+        return 0;
+    }
     if (graphs_check > 0) {
         // (--graphs-check N, the same-state graphs check: this base's prompt path is not deterministic across runs
         // - measured, eager against eager, the FP16 GEMM experts of a multi-row prompt - so a replay is proven

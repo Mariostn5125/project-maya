@@ -154,9 +154,12 @@ struct Stats {
     int64_t store_guesses = 0, store_guess_used = 0, store_cancelled = 0;
     int64_t store_put = 0, store_evicted = 0, store_failed = 0;
     double store_wait_ms = 0.0;
-    double prof_ms[12] = {};        // DS4_PROF: the GPU's time in decode by stage (between layers, attention, routing +
-    int64_t prof_tokens = 0;        // shared expert, experts' gate / up, the wait for the CPU lane, down + post; 8-10 the
-                                   // attention's detail: hc entry, input GEMVs + wq_b, the core)
+    // DS4_PROF decode stages 0-5: between layers, attention output, shared, resident gate/up, wait, down/post.
+    // 6-7: stream fetch + gate/up, early down. 8-10: attention detail. 11: FFN entry through publication.
+    double prof_ms[12] = {};
+    int64_t prof_tokens = 0;
+    int64_t prof_requests = 0, prof_cpu_calls = 0;
+    double prof_service_ms = 0, prof_expert_ms = 0;
     double prof_dev_ms[2][6] = {};  // (the same by CUDA0 / CUDA1 apart) and the profiled steps' rows in all
     int64_t prof_rows = 0;
     // lookahead (decode windows of one): the picks of layers guessed a layer before (the next layer's gate on this
@@ -391,17 +394,16 @@ public:
     /// blocks - a slot naming anything else is not this model's state (a file's .meta says so; slot_load refuses).
     std::string slot_identity() const;
 
+    /// CLI check: toggle only the selected decode optimization and compare every logit from the same state.
+    bool check_decode_switch(int n, bool store_route, std::string& err);
+
     /// (MAYA_DS4_GRAPHS) graphs on or off from here on in this model, the window counter reset - the same-state
     /// check (tools and the --graphs-check run): decode a stretch eager, slot_load back, decode it with the graphs
     /// replaying, the two token streams must be one.  The environment's switch stays what it was: arming here only
     /// opens what it allowed.
     void graphs_arm(bool on);
 
-    /// (MAYA_DS4_GRAPHS) the decode windows a graph has run in this model since the last graphs_arm - 0 when the
-    /// switch is off, the shape is not covered, or graphs disarmed.  A same-state check reads it to prove its
-    /// replayed stretch really replayed: a stretch that disarmed midway answers from eager windows alone, and its
-    /// two token streams agreeing says nothing about the graphs (--graphs-check fails on that, rather than print
-    /// IDENTICAL for two eager runs).
+    /// CUDA graph launches since graphs_arm, including first launches. A window may launch one graph per GPU.
     unsigned graphs_windows() const;
 
     /// The vision tower: the token every position of an image's span carries (-1: no tower).

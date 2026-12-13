@@ -159,7 +159,7 @@ void gemv_f32(GateW W, const float* x, int n, int k, int T, float* y, int ldy, c
 /// launch did not go in.  (=2) T up to kWin tokens: x's rows k apart, y0's and y1's ldy apart (ldy >= n0, n1).
 /// (DS4_X_EARLY) xdst: x's T rows also copied there (xpitch floats apart: the request's rows, host memory) by extra
 /// blocks of the same launch, beside the dots; *x_copied says whether this launch did (the one-token kernels' paths
-/// only: T 1, DS4_ROUTER_ROWS 2 or 0)
+/// only: T 1, DS4_ROUTER_ROWS 2 or 0). STORE_ROUTE uses n1=0 with T=1 and xdst for just the first gate.
 bool gemv_f32_pair(const float* W0, int n0, float* y0, const float* W1, int n1, float* y1, const float* x, int k,
                    cudaStream_t s, int T = 1, int ldy = 0, float* xdst = nullptr, size_t xpitch = 0,
                    bool* x_copied = nullptr);
@@ -461,7 +461,8 @@ struct RoutePair {
     unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: the device's arrival count, 0 between launches - the last block publishes)
     float prior = 0.0f;   // (DS4_ROUTE_PRIOR: route_publish's prior; 0 = none)
 };
-bool route_pair(const RoutePair& a, cudaStream_t s);
+/// STORE_ROUTE: one token, no guess block, publish from the routing block itself.
+bool route_pair(const RoutePair& a, cudaStream_t s, bool current_only = false);
 /// Waits (one thread, on the device) until *seq_ptr == seq.
 void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s);
 /// (DS4_ATTN_PF) wait_seq with a read ahead beside it: block 0 waits for *seq_ptr == seq as wait_seq_kernel does, then

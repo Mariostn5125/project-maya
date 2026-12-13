@@ -625,6 +625,8 @@ std::vector<float> rope_freqs(int dim, int original, double base, double factor,
 // ------------------------------------------------------------------ devices, layers
 struct Dev {
     int id = 0;
+    bool down_early_seen = false;   // --down-early-check: written by this device's worker
+    bool store_route_seen = false;
     cudaStream_t st = nullptr;
     cudaEvent_t ev = nullptr;
     // a window's hc_mix + hc_split beside the layer (their results are read only at its hc_post; the pre norm takes the
@@ -1556,6 +1558,7 @@ struct Model::Impl {
     // another (route_pair), publish as before - checked at load (route_fuse_check).  The load refuses it with
     // DS4_AHEAD other than 1; every other case (no guess, the other members, windows, the drafter) keeps the old path
     bool route_fuse = false;
+    bool store_route = false;   // omit guesses discarded by the RAM store, publish from the routing block
     // DS4_ROUTE_FUSE=2: the same for a decode window's rows too (T up to kWin): the two gates' rows in one launch
     // (gemv_f32_pair's rows form), the routing and the guesses a row in another - checked at load on 1, 3 and kWin rows
     bool route_fuse_win = false;
@@ -1821,6 +1824,7 @@ struct Model::Impl {
     // a window of one through moe_gate_up / moe_down (DS4_MOE_TOKEN=0: win_experts, whose down rows run
     // before the wait for the CPU lane - the same bits, no faster)
     bool moe_token_path = std::getenv("DS4_MOE_TOKEN") == nullptr || std::atoi(std::getenv("DS4_MOE_TOKEN")) != 0;
+    bool down_early = false;   // MAYA_DS4_DOWN_EARLY: wait for the CPU just before the GGUF token combine
     int async_max_t = std::getenv("DS4_ASYNC_T") ? std::atoi(std::getenv("DS4_ASYNC_T")) : 16;   // windows up to this (16 = every window: a row's bits no longer depend on its window's size; 8 before - windows of 9-16 took the host-routed path, another rounding)
     // a layer on one GPU with every expert in its VRAM leaves the host out of its decode: no CPU lane part to wait
     // for, so no mailbox seq and no wait - each wait is a round trip through the host (on Windows HIP, ~1 ms a
@@ -2535,11 +2539,17 @@ struct Model::Impl {
         if (sample_ok) {
             if (any) {
                 double* total = chunk_sample ? cprof_ms : st.prof_ms;
-                const int stages = chunk_sample ? 8 : 12;   // (12: 0-5 the six, 8-10 the attention's detail)
+                const int stages = chunk_sample ? 8 : 12;
                 for (int i = 0; i < stages; ++i) total[i] += sample_ms[i];
                 if (!chunk_sample) {
-                    for (int dv = 0; dv < 2; ++dv)
+                    for (int dv = 0; dv < 2; ++dv) {
+                        // Fold the detail into the same six totals as the window line.
+                        dev_ms[dv][1] += dev_ms[dv][8] + dev_ms[dv][9] + dev_ms[dv][10];
+                        dev_ms[dv][2] += dev_ms[dv][11];
+                        dev_ms[dv][3] += dev_ms[dv][6];
+                        dev_ms[dv][5] += dev_ms[dv][7];
                         for (int i = 0; i < 6; ++i) st.prof_dev_ms[dv][i] += dev_ms[dv][i];
+                    }
                     st.prof_rows += prof_T;
                     ++st.prof_tokens;
                 }
@@ -4054,6 +4064,13 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: a decode window's HC mix, split and norm in one launch, the attention's and the "
                                      "FFN's (DS4_HC_MSN)\n");
         }
+        if (const char* v = ds4_env("DS4_DOWN_EARLY")) {
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_DOWN_EARLY=") + v + ": 1 or 0";
+                return false;
+            }
+            down_early = v[0] == '1';
+        }
         if (const char* v = ds4_env("DS4_X_EARLY")) {
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_X_EARLY=") + v + ": 1 or 0";
@@ -4195,6 +4212,13 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: a decoded token's router stage on the lead in two launches: its gate and "
                                      "the next layer's, then the routing and the guesses (DS4_ROUTE_FUSE)%s\n",
                              route_fuse_win ? "; a decode window's rows too (DS4_ROUTE_FUSE=2)" : "");
+        }
+        if (const char* v = ds4_env("DS4_STORE_ROUTE")) {
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_STORE_ROUTE=") + v + ": 1 or 0";
+                return false;
+            }
+            store_route = v[0] == '1';
         }
         if (const char* v = ds4_env("DS4_ROUTE_PRIOR")) {   // (MAYA_DS4_ROUTE_PRIOR)
             char* end = nullptr;
@@ -17114,6 +17138,7 @@ struct Model::Impl {
             const int li = layer_of[next % kRing].load(std::memory_order_acquire);
             Resp& rp = resps[next % kRing];
             const int T = std::max(1, std::min(kWin, r.T));
+            const double service_start = prof_on ? now_ms() : 0.0;
             for (int t = 0; t < T; ++t) rp.cpu[t] = 0, rp.pmask[t] = 0;
             if (li >= 0 && li < (int) L.size()) {
                 Layer& l = L[(size_t) li];
@@ -17292,6 +17317,10 @@ struct Model::Impl {
                     if (store && store->covers(l.il)) cpu_experts_store(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     lt.c_ms = now_ms() - tc;
+                    if (prof_on) {
+                        ++st.prof_cpu_calls;
+                        st.prof_expert_ms += lt.c_ms;   // includes RAM store lookup and any demand read wait
+                    }
                     lt.n_cpu = (int) ents.size();
                     if (store && store->counts().misses.load(std::memory_order_relaxed) != misses0) lt.warm = false;
                     if (T > 1 && nslots != (int) ents.size()) lt.warm = false;   // (multi-token reuse: not a 1-tok/expert CPU sample)
@@ -17335,6 +17364,10 @@ struct Model::Impl {
                     std::sort(hpicks.begin(), hpicks.end());
                     helper_answer(l, r, rp, next, T, hpicks, hents);
                 }
+            }
+            if (prof_on) {
+                ++st.prof_requests;
+                st.prof_service_ms += now_ms() - service_start;
             }
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &rp.seq = next;
@@ -23859,12 +23892,9 @@ struct Model::Impl {
         if (!graphs_env()) return false;   // (not even asked: silence)
         if (devs.size() != 1 && !par)
             why = "the serial split's hand-offs (events this stack's driver will not let a capture wait)";
-        else if (devs.size() != 1) {   // (the threads form: every member's stream its own capture - allowed, its
-            //  hand-offs flag spins; the copy-idle events would become records inside the graphs, their outside
-            //  waiters not always between executions - DS4_COPY_IDLE=0 keeps them out)
-            if (!std::getenv("DS4_COPY_IDLE") || std::atoi(std::getenv("DS4_COPY_IDLE")) != 0)
-                why = "the copy-idle events (DS4_COPY_IDLE=0 turns them off)";
-        }
+        // Outside copy streams cannot safely wait for a record inside the graph. Apply the remaining
+        // exclusions (especially profiling events) to threaded runs too.
+        else if (devs.size() != 1 && !idle_ev.empty()) why = "the copy-idle events (DS4_COPY_IDLE=0 turns them off)";
         else if (helper_n > 0) why = "a helper engine";
         else if (part_link()) why = "a pool link";
         else if (prof_on) why = "DS4_PROF";
@@ -23925,14 +23955,14 @@ struct Model::Impl {
         return v;
     }
     unsigned graphs_win_n = 0;   // (the decode-step windows graphs have run)
-    unsigned graphs_launched = 0;   // (the cudaGraphLaunch calls that answered a window - a capture's
-                                    //  first run and every bucket hit alike: a check's proof that its
-                                    //  replayed stretch really replayed, not two eager runs)
+    unsigned graphs_replays = 0;   // windows answered by a bucket hit, excluding a capture's first launch
+    unsigned graphs_launched = 0;   // cudaGraphLaunch calls across devices, including first launches
     // the same-state check's runtime arm (Model::graphs_arm): graphs off for the reference stretch, on - the
     // counter reset so a set MAX_WIN counts the checked stretch alone - for the replayed one
     void graphs_arm(bool on) {
         graphs_armed = on;
         graphs_win_n = 0;
+        graphs_replays = 0;
         graphs_launched = 0;
     }
     // the fill's entries against the bucket's: the shape must hold - the same kernels in the same order, each
@@ -24320,6 +24350,17 @@ struct Model::Impl {
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
         const uint64_t ph = graphs_phase(p0, T);
+        auto launch = [&](GraphWin& w) -> bool {
+            for (GraphMem& m : w.mem) {
+                if (m.x == nullptr) continue;
+                Dev& md = devs[(size_t) m.dev];
+                CK(cudaSetDevice(md.id));
+                CK(cudaGraphLaunch(m.x, md.st));
+                if (devs.size() > 1) win_submit(md.st);   // WDDM: a peer may already be polling this graph's flag
+                ++graphs_launched;
+            }
+            return true;
+        };
         auto drop = [&](GraphWin& w) {
             for (GraphMem& m : w.mem) {   // (a member's exec and graph die in their own member's context - a
                 if (m.x == nullptr && m.g == nullptr) continue;   //  destroy from another's refused or worse,
@@ -24551,12 +24592,9 @@ struct Model::Impl {
                             std::fprintf(stderr, "ds4: graphs replay: win %u member %d p0 %lld T %d ar %u (%zu "
                                          "entries)\n", wplan.win, m.dev, (long long) p0, T,
                                          devs[(size_t) m.dev].ar_seq, m.cap.size());
-                for (GraphMem& m : w->mem) {
-                    if (m.x == nullptr) continue;
-                    cudaSetDevice(devs[(size_t) m.dev].id);
-                    CK(cudaGraphLaunch(m.x, devs[(size_t) m.dev].st));
-                    ++graphs_launched;
-                }
+                if (!launch(*w)) return false;
+                if (++graphs_replays == 1)
+                    std::fprintf(stderr, "ds4: first CUDA graph replay at position %lld\n", (long long) p0);
                 return true;
             }
             err.clear();
@@ -24649,8 +24687,7 @@ struct Model::Impl {
         }
         gscratch = GraphWin();
         gfill = GraphWin();   // (the fill's journals released - the audit read, the bucket promoted)
-        bool any = false;
-        for (int di : members) any = any || !w->mem[(size_t) di].jr.e.empty();
+        bool matched = true;
         for (int di : members) {
             GraphMem& m = w->mem[(size_t) di];
             if (m.jr.e.empty()) continue;   // (a device with no work of this window: no graph of it)
@@ -24674,23 +24711,9 @@ struct Model::Impl {
             m.capa = std::move(m.jr.a);
             m.jr.e.clear();
             m.jr.a.clear();
-            if (!graphs_match(m)) {
-                // the window still runs - its own capture's graph, the values its own traversal staged.  The
-                // bucket cannot be re-fed without the match, so graphs disarm and decode continues eager; the
-                // window's bookkeeping already advanced in its one traversal, and an eager retry would advance
-                // it a second time (the recap hangs' very shape)
-                for (int dj : members) {
-                    GraphMem& mm = w->mem[(size_t) dj];
-                    if (mm.x == nullptr) continue;
-                    cudaSetDevice(devs[(size_t) dj].id);
-                    CK(cudaGraphLaunch(mm.x, devs[(size_t) dj].st));
-                    ++graphs_launched;
-                }
-                disarm("a captured launch would not match its journal entry");
-                return true;
-            }
+            // Even if this exec cannot be re-fed, instantiate its peers before running the capture.
+            if (!graphs_match(m)) matched = false;
         }
-        (void) any;
         w->seq = (unsigned) sq_bound;
         w->T = (unsigned) T;
         w->spec = spec_win;
@@ -24702,14 +24725,9 @@ struct Model::Impl {
                     std::fprintf(stderr, "ds4: graphs first run: win %u member %d p0 %lld T %d ar %u (%zu entries)\n",
                                  wplan.win, di, (long long) p0, T, devs[(size_t) di].ar_seq,
                                  w->mem[(size_t) di].cap.size());
-        for (int di : members) {
-            GraphMem& m = w->mem[(size_t) di];
-            if (m.x == nullptr) continue;
-            cudaSetDevice(devs[(size_t) di].id);
-            CK(cudaGraphLaunch(m.x, devs[(size_t) di].st));
-            ++graphs_launched;
-        }
-        if (w_was_recap && graphs_recaps > kGraphReCap)
+        if (!launch(*w)) return false;
+        if (!matched) disarm("a captured launch would not match its journal entry");
+        else if (w_was_recap && graphs_recaps > kGraphReCap)
             disarm("a shape that keeps leaving its buckets");
         return true;
     }
@@ -25789,19 +25807,29 @@ struct Model::Impl {
                 rp.a_n = nx1->n_exp;
                 rp.m = m1;
                 rp.T = T;
-                rp.pub_cnt = d.pub_cnt;   // (route_pair uses it only with DS4_PUB_FOLD=1)
+                rp.pub_cnt = d.pub_cnt;   // DS4_PUB_FOLD or STORE_ROUTE
             }
             if (route_fusable(l, nx1, m1, D)) {   // (a GEMV not gone in reaches no routing; a routing, no publish)
-                // (DS4_X_EARLY: x into the request by the GEMV launch's extra blocks; not MAYA_MIXED_HELPER's lead)
-                const bool xe = x_early && !rh_lead && wp.nrow == 0;
-                bool xc = false;
-                const bool gv = gemv_f32_pair(l.gate_w, l.n_exp, d.glog, nx1->gate_w, nx1->n_exp, d.glog_a, d.x, D, s, T,
-                                              1024, xe ? &preq->x[0][0] : nullptr, xe ? (size_t) kMaxDim : 0, &xc);
+                // ahead_ask discards all guesses for a store-covered destination unless STORE_AHEAD is on.
+                // Keep the current gate's dots and picks, send x beside the dots and publish zero guesses.
+                const bool current = store_route && graphs_step && T == 1 && wp.nrow == 0 && nm == 1 &&
+                                     !rh_lead && helper_n == 0 && store && !store_ahead && store->covers(nx1->il);
+                bool xc = false, gv;
+                if (current) {
+                    graphs::Dyn dyn;   // xdst follows the mailbox ring
+                    gv = gemv_f32_pair(l.gate_w, l.n_exp, d.glog, l.gate_w, 0, nullptr, d.x, D, s, 1, 1024,
+                                       &preq->x[0][0], kMaxDim, &xc);
+                } else {
+                    const bool xe = x_early && !rh_lead && wp.nrow == 0;
+                    gv = gemv_f32_pair(l.gate_w, l.n_exp, d.glog, nx1->gate_w, nx1->n_exp, d.glog_a, d.x, D, s, T,
+                                       1024, xe ? &preq->x[0][0] : nullptr, xe ? (size_t) kMaxDim : 0, &xc);
+                }
                 rp.x_sent = xc ? 1 : 0;
-                if (!gv || !route_pair(rp, s)) {
+                if (!gv || !route_pair(rp, s, current)) {
                     err = "the fused router stage: a launch did not go in";
                     return false;
                 }
+                if (current) d.store_route_seen = true;
             } else {
                 gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
                 // lookahead: the next layers' guesses (their gate on this FFN input), published below
@@ -25824,6 +25852,7 @@ struct Model::Impl {
                               prior_for(l));
             }
             if (rh_mir() && lead && !rh_req_out(slot, T, s, err)) return false;
+            prof_mark(d, 11);
             {
                 x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)};
                 if (!mv_n(d, js, 2, err, ffn_q8)) return false;
@@ -25876,6 +25905,18 @@ struct Model::Impl {
                     x3::MoeArgs m2 = ma;
                     m2.plan_ptr = LD.plan2;
                     gg::moe_gate_up(m2, d.x, d.xg, s);
+                    prof_mark(d, 6);
+                }
+                // The GPU plan and all its gate/up rows are ready, including streamed picks. Only
+                // the combine consumes the mailbox. Keep the same wait and the same summation order.
+                const float* parts = nullptr;
+                if (down_early && graphs_step && mx && lead && nm == 1 && !zc_nowait && !rh_lead &&
+                    !l.mtp && wp.nrow == 0) {
+                    parts = gg::moe_down_parts(ma, d.xg, s);
+                    if (parts != nullptr) {
+                        d.down_early_seen = true;
+                        prof_mark(d, 7);
+                    }
                 }
                 const bool rhd = rh_mir() && lead && rh_direct_on(l);
                 if ((lead || lane_m) && !zc_nowait && !rhd && !late) wait_seq(&resps[slot].seq, sq, s);
@@ -25884,8 +25925,9 @@ struct Model::Impl {
                     ma.cpu_part = rh_dresp->part[0];
                     ma.cpu_flag = rhd ? rh_ones : &rh_dresp->cpu[0];
                 }
-                prof_mark(d, 4);
-                if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                if ((lead || lane_m) && !zc_nowait && !late) prof_mark(d, 4);
+                if (parts != nullptr) gg::moe_combine(ma, parts, d.sh_out, d.moe_out, s);
+                else if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
                 else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
             } else {   // each distinct expert read once for the window's tokens
                 // the PCIe lane (a layer that streams, ln_win): the window's experts the host streams pulled into this
@@ -25964,6 +26006,7 @@ struct Model::Impl {
             if (mi == 0 && l.mtp) st.draft_experts += (int64_t) T * l.k_exp;
             if (nm > 1) window_allreduce(d, d.moe_out, T * D, mi, ag, s);
             if (late) {   // (DS4_MOE_LATE_PART: every member, the answer's rows onto the group's sums)
+                prof_mark(d, 5);
                 // (DS4_ATTN_PF: the wait reads the next layer's weights ahead beside it - the same results)
                 const PfSet* ps = attn_pf != 0 && T <= kWin && (size_t) L0.il < pf_sets.size() &&
                                           (size_t) mi < pf_sets[(size_t) L0.il].size() &&
@@ -25972,6 +26015,7 @@ struct Model::Impl {
                                       : nullptr;
                 if (ps != nullptr) wait_seq_pf(&resps[slot].seq, sq, *ps, d.pf_stop, ++d.pf_tok, d.pf_blocks, s);
                 else wait_seq(&resps[slot].seq, sq, s);
+                prof_mark(d, 4);
             }
             // (DS4_LATE_POST: the add and hc_post in one launch - no hc_side, no ablation)
             bool lp = false;
@@ -27474,6 +27518,68 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::str
     return p_->slot_load(data, bytes, n_pos, err, pics);
 }
 std::string Model::slot_identity() const { return p_->slot_identity(); }
+
+bool Model::check_decode_switch(int n, bool store_route, std::string& err) {
+    err.clear();
+    bool& enabled = store_route ? p_->store_route : p_->down_early;
+    if (!enabled || n < 1 || pos() == 0 || p_->logits_all) {
+        err = std::string("need MAYA_DS4_") + (store_route ? "STORE_ROUTE" : "DOWN_EARLY") +
+              "=1 and a prompt with last-row logits";
+        return false;
+    }
+    // A slot restores the conversation, not the last logits. Feed both runs the same
+    // greedy inputs, including the first token sampled before the reference run.
+    const int64_t start = pos();
+    std::vector<uint8_t> slot;
+    if (!slot_save(slot, err)) return false;
+    std::vector<int> input;
+    std::vector<std::vector<float>> ref;
+    graphs_arm(false);
+    enabled = false;
+    for (int i = 0; i < n; ++i) {
+        input.push_back(sample(0, 1, 1, 0, 1, 0));
+        ref.emplace_back();
+        if (input.back() < 0 || !step(input.back(), true, err) || !logits(ref.back())) {
+            if (err.empty()) err = "reference decode failed";
+            break;
+        }
+    }
+    enabled = true;
+    graphs_arm(true);
+    if (!err.empty() || !slot_load(slot.data(), slot.size(), start, err)) return false;
+    for (auto& d : p_->devs) d.down_early_seen = d.store_route_seen = false;
+    const int64_t cpu0 = stats().cpu_experts, stream0 = stats().stream_experts;
+    std::vector<float> row;
+    for (int i = 0; i < n; ++i) {
+        if (!step(input[i], true, err) || !logits(row) || row.size() != (size_t) vocab()) {
+            if (err.empty()) err = "second decode failed";
+            return false;
+        }
+        if (ref[i].size() != row.size() || std::memcmp(ref[i].data(), row.data(), row.size() * sizeof(float))) {
+            err = "logits differ at position " + std::to_string(start + i);
+            return false;
+        }
+    }
+    bool seen = false;
+    for (const auto& d : p_->devs) seen = seen || (store_route ? d.store_route_seen : d.down_early_seen);
+    if (!seen || stats().cpu_experts == cpu0) {
+        err = "vacuous comparison (selected path unused or no CPU experts)";
+        return false;
+    }
+#if !defined(MAYA_USE_HIP)
+    if (p_->graphs_env()) {
+        std::fprintf(stderr, "decode check: %u graph launches, %u replayed windows\n", graphs_windows(), p_->graphs_replays);
+        if (!p_->graphs_replays || !p_->graphs_armed) {
+            err = "graphs requested but no bucket replayed or graphs disarmed (see MAYA_DS4_GRAPHS_DEBUG=1)";
+            return false;
+        }
+    }
+#endif
+    std::fprintf(stderr, "decode check: %lld CPU experts, %lld streamed in the second pass\n",
+                 (long long) (stats().cpu_experts - cpu0), (long long) (stats().stream_experts - stream0));
+    return true;
+}
+
 void Model::graphs_arm(bool on) { p_->graphs_arm(on); }
 unsigned Model::graphs_windows() const {
 #if defined(MAYA_USE_HIP)

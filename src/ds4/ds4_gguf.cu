@@ -2163,11 +2163,11 @@ void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s)
     check("moe_gate_up");
 }
 
-void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s) {
-    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the combine's cpu_part / cpu_flag / cpu_picks - the answer's ring slot)
-    if (!mx_geometry("moe_down", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
+const float* moe_down_parts(const x3::MoeArgs& a, const float* h, cudaStream_t s) {
+    graphs::Dyn dyn;
+    if (!mx_geometry("moe_down", a.k, a.n_embd, a.n_ff) || h == nullptr) return nullptr;
     Scratch* sc = scratch(s);
-    if (sc == nullptr) return;
+    if (sc == nullptr) return nullptr;
     MxArgs m = mx_args(a.lay, a.n_embd, a.n_ff, a.limit);
     m.plan_ptr = a.plan_ptr;
     m.h = const_cast<float*>(h);
@@ -2178,7 +2178,7 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     (mx ? q8_quant : iq_act_quant)(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
     if (!mx) {   // a low-bit down: ds4_iq's, then the same combine
         iq::Args ia;
-        if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_down", false)) return;
+        if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_down", false)) return nullptr;
         ia.plan_ptr = a.plan_ptr;
         ia.part = sc->part;
         ia.hq = sc->hq;
@@ -2187,10 +2187,15 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     } else {
         launch_groups<DownK>(m, a.n_embd, a.k, 1, s);
     }
+    return sc->part;
+}
+
+void moe_combine(const x3::MoeArgs& a, const float* part, const float* sh_out, float* out, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the combine's cpu_part / cpu_flag / cpu_picks - the answer's ring slot)
     CombArgs c{};
     c.plan_ptr = a.plan_ptr;
     c.plan_w = a.plan_w;
-    c.part = sc->part;
+    c.part = part;
     c.cpu_part = a.cpu_part;
     c.cpu_stride = (size_t) a.n_embd;
     c.cpu_flag = a.cpu_flag;
@@ -2204,6 +2209,10 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     c.n_embd = a.n_embd;
     pdl_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), 1), 128, 0, s, c);
     check("moe_down");
+}
+
+void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s) {
+    if (const float* part = moe_down_parts(a, h, s)) moe_combine(a, part, sh_out, out, s);
 }
 
 bool win_experts(const x3::WinArgs& a, cudaStream_t s) {

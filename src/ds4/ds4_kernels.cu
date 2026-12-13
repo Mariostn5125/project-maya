@@ -3533,22 +3533,25 @@ __global__ void __launch_bounds__(512) route_ahead_kernel(const float* __restric
 // route_publish launches it.  (=2, a window's T rows: the pair a row, t = blockIdx.y, both logits rows 1024 apart as
 // the old kernels read them.)  The old kernels stay as they are: route_fuse_check (ds4_model.cu) compares the two
 // (DS4_PUB_FOLD) a route_pair block's end: every thread's stores ordered system-wide, then the block counts itself; the
-// launch's last block (2 T of them) publishes as publish_kernel does - na, T, a system fence, then seq - and zeroes the
-// count for the next launch
+// last block (of 2 T, or one for STORE_ROUTE) publishes as publish_kernel does - na, T, a system fence, then
+// seq - and zeroes the count for the next launch
 __device__ __forceinline__ void route_pair_arrive(const RoutePair& a) {
     if (a.pub_cnt == nullptr) return;
-    __threadfence_system();
-    __syncthreads();
+    const unsigned total = gridDim.x * gridDim.y;
+    // With one block and x already copied by the preceding GEMV, only thread 0 wrote the request here.
+    if (total > 1 || !a.x_sent) {
+        __threadfence_system();
+        __syncthreads();
+    }
     if (threadIdx.x != 0) return;
-    const unsigned total = 2u * gridDim.y;
-    if (atomicAdd(a.pub_cnt, 1u) != total - 1u) return;
+    if (total > 1 && atomicAdd(a.pub_cnt, 1u) != total - 1u) return;
     __threadfence_system();
     a.req->na[0] = a.na0;
     a.req->na[1] = a.na1;
     a.req->T = a.T;
     __threadfence_system();
     *(volatile unsigned*) &a.req->seq = a.seq;
-    *(volatile unsigned*) a.pub_cnt = 0u;
+    if (total > 1) *(volatile unsigned*) a.pub_cnt = 0u;
 }
 __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
     if (blockIdx.x == 0) {
@@ -4559,7 +4562,7 @@ void route_ahead(const float* logits, const float* bias, int n, int m, int T, Re
     if (req != nullptr && m > 0 && T > 0 && n <= 1024 && off + m <= kAhead)
         pdl_launch(route_ahead_kernel, T, 512, 0, s, logits, bias, n, m, req, off);
 }
-bool route_pair(const RoutePair& a, cudaStream_t s) {
+bool route_pair(const RoutePair& a, cudaStream_t s, bool current_only) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the mailbox's ring slot and the request's sequence, both inside)
     if (a.req == nullptr || a.n < 1 || a.n > 1024 || a.k < 1 || a.k > kPicks || a.a_n < 1 || a.a_n > 1024 || a.m < 1 ||
         a.off < 0 || a.off + a.m > kAhead || a.dim < 1 || a.dim > kMaxDim || a.T < 1 || a.T > kWin)
@@ -4576,8 +4579,11 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
         const char* e = std::getenv("DS4_PUB_FOLD");
         return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
     }();
-    if (!pub_env) b.pub_cnt = nullptr;
-    raw_launch(route_pair_kernel, dim3(2, (unsigned) b.T), 512, 0, s, b);
+    if (current_only) {
+        if (b.T != 1 || b.pub_cnt == nullptr) return false;
+        b.na0 = b.na1 = 0;   // the service thread must never read stale guesses from the ring
+    } else if (!pub_env) b.pub_cnt = nullptr;
+    raw_launch(route_pair_kernel, dim3(current_only ? 1 : 2, (unsigned) b.T), 512, 0, s, b);
     if (cudaGetLastError() != cudaSuccess) return false;   // (a routing that did not go in is never published)
     if (b.pub_cnt != nullptr) return true;   // (DS4_PUB_FOLD: published by the launch's last block)
     raw_launch(publish_kernel, 1, 1, 0, s, a.req, a.T, a.seq, a.na0, a.na1, (Resp*) nullptr, (int*) nullptr,
@@ -4844,7 +4850,9 @@ static bool gemv_f32_pair_t(const TW* W0, int n0, float* y0, const TW* W1, int n
                             cudaStream_t s, int T, int ldy, float* xdst = nullptr, size_t xpitch = 0,
                             bool* x_copied = nullptr) {
     if (x_copied != nullptr) *x_copied = false;
-    if (n0 < 1 || n1 < 1 || k < 4 || k % 4 != 0 || T < 1 || T > kWin || (T > 1 && ldy < std::max(n0, n1)))
+    const bool current_only = n1 == 0 && T == 1 && xdst != nullptr;
+    if (n0 < 1 || (n1 < 1 && !current_only) || k < 4 || k % 4 != 0 ||
+        T < 1 || T > kWin || (T > 1 && ldy < std::max(n0, n1)))
         return false;
     const int b0 = (int) cdiv(n0, kThreads / 32), b1 = (int) cdiv(n1, kThreads / 32);
     // (DS4_X_EARLY: x's rows into xdst by extra blocks; 16-byte rows only)
@@ -5752,6 +5760,9 @@ void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaSt
 }
 void win_submit(cudaStream_t s) {
 #if defined(_WIN32)
+    // A fill enqueues no flag writer. Querying the stream during capture is invalid.
+    // The graph launcher submits the real flag writers on each participating device.
+    if (graphs::t_mode != graphs::Mode::kEager) return;
     static const bool on = [] {
         const char* v = std::getenv("DS4_WIN_SUBMIT");
         return v == nullptr || std::atoi(v) != 0;
