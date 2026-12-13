@@ -61,6 +61,33 @@
 #include <thread>
 #include <type_traits>
 
+#include <map>
+// ---- refusal-direction ablation (HY4F_ABLATE file format of alesha-pro/project-maya, branch hy4-flash) ----
+// x_s -= scale * sum_j (x_s . v_sj) v_sj for the k orthonormal rows v_s of hyper-connection stream s; grid (rows, hc)
+__global__ void hy4_abl_kernel(float* X, const float* V, int k, int E, int hc, float scale) {
+    float* x = X + ((size_t) blockIdx.x * hc + blockIdx.y) * E;
+    const float* v = V + (size_t) blockIdx.y * k * E;
+    __shared__ float red[32];
+    for (int j = 0; j < k; ++j, v += E) {
+        float d = 0.0f;
+        for (int i = threadIdx.x; i < E; i += blockDim.x) d += x[i] * v[i];
+        for (int o = 16; o > 0; o >>= 1) d += __shfl_down_sync(0xffffffffu, d, o);
+        if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = d;
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            float t = threadIdx.x < (blockDim.x >> 5) ? red[threadIdx.x] : 0.0f;
+            for (int o = 16; o > 0; o >>= 1) t += __shfl_down_sync(0xffffffffu, t, o);
+            if (threadIdx.x == 0) red[0] = t;
+        }
+        __syncthreads();
+        d = red[0] * scale;
+        __syncthreads();
+        for (int i = threadIdx.x; i < E; i += blockDim.x) x[i] -= d * v[i];
+        __syncthreads();
+    }
+}
+
+
 namespace hy4 {
 
 namespace iq = maya::ds4::gguf::iq;
@@ -5905,12 +5932,57 @@ struct Model::Impl {
         return true;
     }
 
+    // ---- refusal-direction ablation (HY4_ABLATE) ----
+    int abl_k = -1;
+    float abl_scale = 1.0f;
+    std::vector<float> abl_host;
+    std::map<int, float*> abl_dev;
+    void abl_load() {
+        abl_k = 0;
+        const char* f = std::getenv("HY4_ABLATE");
+        if (!f || !*f) return;
+        if (const char* sc = std::getenv("HY4_ABLATE_SCALE")) abl_scale = (float) std::atof(sc);
+        FILE* fp = std::fopen(f, "rb");
+        int32_t h[4] = {0, 0, 0, 0};
+        bool ok = fp && std::fread(h, sizeof(h), 1, fp) == 1 && h[0] == g.n_layer + 1 && h[1] == g.hc && h[2] > 0 &&
+                  h[2] <= 64 && h[3] == g.n_embd;
+        if (ok) {
+            abl_host.resize((size_t) h[0] * h[1] * h[2] * h[3]);
+            ok = std::fread(abl_host.data(), sizeof(float), abl_host.size(), fp) == abl_host.size();
+        }
+        if (fp) std::fclose(fp);
+        if (!ok) {
+            std::fprintf(stderr, "maya-hy4: HY4_ABLATE %s: wrong header or size (file %d/%d/%d/%d, model %d+1/%d/k/%d) - OFF\n", f,
+                         h[0], h[1], h[2], h[3], g.n_layer, g.hc, g.n_embd);
+            return;
+        }
+        abl_k = h[2];
+        std::fprintf(stderr, "maya-hy4: refusal directions projected out: %d per stream at %d points, scale %.2f (%s)\n",
+                     abl_k, h[0], abl_scale, f);
+    }
+    void abl_apply(int dev, float* X, int rows, int point, cudaStream_t st) {
+        if (abl_k < 0) abl_load();
+        if (!abl_k || rows <= 0) return;
+        float*& d = abl_dev[dev];
+        if (!d) {
+            int cur = 0;
+            cudaGetDevice(&cur);
+            cudaSetDevice(dev);
+            cudaMalloc(&d, abl_host.size() * sizeof(float));
+            cudaMemcpy(d, abl_host.data(), abl_host.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaSetDevice(cur);
+        }
+        hy4_abl_kernel<<<dim3((unsigned) rows, (unsigned) g.hc), 256, 0, st>>>(
+            X, d + (size_t) point * g.hc * abl_k * g.n_embd, abl_k, g.n_embd, g.hc, abl_scale);
+    }
+
     // A trunk layer's attention half: the hyper-connections' pre-mix, the norm, attn_core, the post-mix
     // (tensor parallel: member tpm's partial output summed over the members - sync v - before the post-mix)
     bool attention(Layer& l, Gpu& gp, int T, int64_t p0, std::string& err, int tpm = -1, unsigned v = 0) {
         const int E = g.n_embd;
         cudaStream_t s = gp.s;
         if (inject) k::set_mix_out(gp.rl);
+        abl_apply(gp.dev, gp.x, T, l.il, s);
         // (xa's int8 rows from the mix's own launch: the stream's GEMVs', and the side stream's where the layer forks)
         const bool f8 = q8f(T), af8 = !l.ix && T <= W && gp.atf && gp.s4 != nullptr && !dump && !inject;
         const bool xa_pre = k::hc_pre(gp.x, T, g.hc, E, l.hca_fn, l.hca_scale, l.hca_base, g.eps, g.hc_eps, g.hc_mag, gp.xa,
@@ -10762,6 +10834,7 @@ struct Model::Impl {
                    const float* x_in = nullptr, bool skip_d2h = false) {
         const int E = g.n_embd, hc = g.hc;
         Gpu& hg = G[(size_t) head_gpu];
+        abl_apply(hg.dev, const_cast<float*>(x_in ? x_in : hg.x), T, g.n_layer, hg.s);
         k::hc_head(x_in ? x_in : hg.x, T, hc, E, hh_fn, hh_scale, hh_base, g.eps, g.hc_eps, hg.hcur, hg.s, hc_el());
         dbg("hc_head", -1, hg, hg.hcur + (size_t) (T - 1) * E, 1, E);
         k::rmsnorm(hg.hcur, E, T, E, out_norm, g.eps, hg.hcur, E, hg.s);
@@ -11536,6 +11609,7 @@ struct Model::Impl {
     // a half's attention: the inputs (Engram), the pre-mix, the attention, its partial out
     bool attn_out(Layer& l, Gpu& gv, int T, int64_t p0, int r0, int m, unsigned v, std::string& err) {
         if (l.eg >= 0 && !engram(l, gv, T, err, r0)) return false;
+        abl_apply(gv.dev, gv.x, T, l.il, gv.s);   // M-041: the half path too (two-GPU), projection is idempotent at scale 1
         k::hc_pre(gv.x, T, g.hc, g.n_embd, l.hca_fn, l.hca_scale, l.hca_base, g.eps, g.hc_eps, g.hc_mag, gv.xa, gv.post,
                   gv.s, l.attn_norm, g.eps, hc_el());
         if (!attn_core(l, gv, T, p0, err, m, v)) return false;
@@ -11665,6 +11739,7 @@ struct Model::Impl {
     bool member_head(int m, Gpu& gp, int T, int want, float* logits_out, unsigned xv, std::string& err) {
         const int E = g.n_embd, hc = g.hc, nr = head_rows, r0 = m * head_rows;
         const HeadPart& hp = head_m[(size_t) m];
+        abl_apply(gp.dev, gp.x + (size_t) (T - want) * hc * E, want, g.n_layer, gp.s);
         k::hc_head(gp.x + (size_t) (T - want) * hc * E, want, hc, E, hp.fn, hp.scale, hp.base, g.eps, g.hc_eps, gp.hcur,
                    gp.s, hc_el());
         k::rmsnorm(gp.hcur, E, want, E, hp.norm, g.eps, gp.hcur, E, gp.s);
